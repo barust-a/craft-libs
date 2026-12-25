@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 120">
+<style>@import url("fonts.css"); .cls-1{fill:#e30613} #blue{fill:#0066cc} .a.b.c.d.e.f.g.h.i.j.k{fill:#ffcc00}</style>
+<rect class="cls-1" x="10" y="10" width="120" height="100"/>
+<rect id="blue" class="a b c d e f g h i j k" x="160" y="10" width="120" height="100"/>
+</svg>
