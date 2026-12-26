@@ -10,7 +10,7 @@ class App:
         with open(token_file, "w") as f: f.write(token)
         os.chmod(token_file, 0o600)
         up = name.upper()
-        env = dict(os.environ, **{f"{up}_CONFIG_DIR": profile, f"{up}_PROFILE_DIR": profile, f"{up}_CONTROL_TOKEN": token})
+        env = dict(os.environ, **{f"{up}_CONFIG_DIR": profile, f"{up}_PROFILE_DIR": profile, f"{up}_DATA_DIR": profile, "HOME": profile, f"{up}_CONTROL_TOKEN": token})
         args = list(args)
         if name == "photocraft":
             env.pop(f"{up}_CONTROL_TOKEN")
