@@ -367,7 +367,9 @@ embedded table (and a PNG's transparent entry) so `photocraft-io` can open them 
   and alpha samples, with their `kind` in the ExtraSamples tag (a reserved `kind` above 2 is
   written as 0). Each plane must be exactly
   `width × height × sample.bytes()` bytes; a plane of any other length, and more than 16 planes,
-  are encode errors rather than silently truncated or reinterpreted.
+  are encode errors rather than silently truncated or reinterpreted. Compressed strips are made in
+  parallel on native targets and written in order, so the file doesn't depend on the number of
+  threads.
 * **EXR**
   * Multi-part files (a Maya/Arnold render writes one part per AOV) open the part that
     looks most like a colour image — RGBA beats RGB beats YA beats a single channel, so a

@@ -1,4 +1,5 @@
 use super::bands::convert_ab;
+use super::strips::{self, Coding};
 use super::tags::{F, TAG_IMAGE_SOURCE_DATA, TAG_PHOTOSHOP, TAG_XMP, TEXT_TAGS};
 use super::{
     ChannelLayout, CmykA16, CmykA32F, CodecError, Cow, EncodeOptions, ExifDirs, GrayA8, GrayA16, GrayA32F, Image, Lab8, Lab16, LabA8, LabA16,
@@ -128,18 +129,33 @@ pub(super) fn try_with_capacity<T>(len: usize) -> io::Result<Vec<T>> {
     alloc_empty(len).map_err(io_error)
 }
 
+/// The error of a file that the system has no memory for.
+pub(super) fn no_room() -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate the TIFF file")
+}
+
 /// The TIFF being written. Its buffer grows fallibly, where a plain `Cursor<Vec<u8>>` ends the
 /// process when the system refuses the memory.
-struct Output(Cursor<Vec<u8>>);
+#[derive(Default)]
+pub(super) struct Output(Cursor<Vec<u8>>);
+
+impl Output {
+    pub(super) fn len(&self) -> usize {
+        self.0.get_ref().len()
+    }
+
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.0.into_inner()
+    }
+}
 
 impl Write for Output {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let end = usize::try_from(self.0.position()).ok().and_then(|at| at.checked_add(bytes.len()));
         let buffer = self.0.get_mut();
-        let refused = || io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate the TIFF file");
-        let end = end.ok_or_else(refused)?;
+        let end = end.ok_or_else(no_room)?;
         if end > buffer.capacity() && (!may_allocate() || buffer.try_reserve(end - buffer.len()).is_err()) {
-            return Err(refused());
+            return Err(no_room());
         }
         self.0.write(bytes)
     }
@@ -321,6 +337,7 @@ struct TagSet<'a> {
     extra_samples: &'a [u16],
     photoshop_resources: Option<&'a [u8]>,
     photoshop_layers: Option<&'a [u8]>,
+    coding: Coding,
     /// An image pyramid level: written with `NewSubfileType` 1 (reduced resolution).
     reduced: bool,
 }
@@ -328,14 +345,19 @@ struct TagSet<'a> {
 /// TIFF `NewSubfileType` (254).
 const TAG_NEW_SUBFILE_TYPE: u16 = 254;
 
-/// Writes one image directory. (The `tiff` encoder only compresses through `write_data`, which
-/// takes every sample at once.)
+/// Writes one image directory. (The `tiff` crate's own image encoder compresses the strips one
+/// after the other.)
 fn write_one<C, K>(enc: &mut TiffEncoder<&mut Output, K>, w: u32, h: u32, data: &[C::Inner], tags: &TagSet<'_>) -> tiff::TiffResult<()>
 where
     C: TiffColorType,
+    C::Inner: Sync,
     [C::Inner]: TiffValue,
     K: TiffKind,
 {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "the samples do not fill the image");
+    let row = (w as usize).checked_mul(C::BITS_PER_SAMPLE.len()).ok_or_else(invalid)?;
+    let samples = row.checked_mul(h as usize).filter(|&n| n > 0).ok_or_else(invalid)?;
+    let data = data.get(..samples).ok_or_else(invalid)?;
     // The Exif and GPS directories go before the image, outside its chain; IFD0 points to them.
     let mut sub = |e: &ExifDirs, fields: &[tiff_exif::Field]| (!fields.is_empty()).then(|| tiff_exif::write_directory(enc, fields, e.le)).transpose();
     let exif_at = match &tags.exif {
@@ -346,10 +368,18 @@ where
         Some(e) => sub(e, &e.gps)?,
         None => None,
     };
-    let mut im = enc.new_image::<C>(w, h)?;
-    let d = im.encoder();
+    let mut directory = enc.image_directory()?;
+    let d = &mut directory;
+    d.write_tag(Tag::ImageWidth, w)?;
+    d.write_tag(Tag::ImageLength, h)?;
+    tags.coding.write_tags(d, row * size_of::<C::Inner>())?;
+    d.write_tag(Tag::PhotometricInterpretation, C::TIFF_VALUE.to_u16())?;
+    d.write_tag(Tag::SamplesPerPixel, u16::try_from(C::BITS_PER_SAMPLE.len())?)?;
+    // TIFF requires a resolution: one pixel per unit, without a unit, unless it is known.
+    d.write_tag(Tag::XResolution, Rational { n: 1, d: 1 })?;
+    d.write_tag(Tag::YResolution, Rational { n: 1, d: 1 })?;
+    d.write_tag(Tag::ResolutionUnit, ResolutionUnit::None.to_u16())?;
     if let Some((x, y)) = tags.dpi {
-        // Written as plain tags: the image encoder's own resolution setters panic on a write error.
         d.write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch.to_u16())?;
         d.write_tag(Tag::XResolution, Rational { n: (x * 1000.0).round() as u32, d: 1000 })?;
         d.write_tag(Tag::YResolution, Rational { n: (y * 1000.0).round() as u32, d: 1000 })?;
@@ -386,7 +416,8 @@ where
     if let Some(l) = tags.photoshop_layers {
         write_bytes_tag(d, Tag::Unknown(TAG_IMAGE_SOURCE_DATA), Type::UNDEFINED, l)?;
     }
-    im.write_data(data)
+    strips::write::<C, K>(d, data, row, tags.coding)?;
+    directory.finish()
 }
 
 /// A Lab image as CIELab stores it: a* and b* signed, 8 or 16 bits (CIELab has no float form:
@@ -627,17 +658,6 @@ pub(crate) fn encode(src: &Image, plan: Plan, opts: &EncodeOptions) -> Result<Ve
 }
 
 fn encode_ready(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>, CodecError> {
-    let compression = match opts.tiff_compression {
-        TiffCompression::None => tiff::encoder::Compression::Uncompressed,
-        TiffCompression::Lzw => tiff::encoder::Compression::Lzw,
-        TiffCompression::Deflate => tiff::encoder::Compression::Deflate(tiff::encoder::DeflateLevel::Balanced),
-        TiffCompression::PackBits => tiff::encoder::Compression::Packbits,
-    };
-    let predictor = if !img.sample_type().is_float() && matches!(opts.tiff_compression, TiffCompression::Lzw | TiffCompression::Deflate) {
-        tiff::encoder::Predictor::Horizontal
-    } else {
-        tiff::encoder::Predictor::None
-    };
     let text: Vec<(Tag, &str)> = if opts.embed_metadata {
         img.meta
             .text
@@ -677,6 +697,7 @@ fn encode_ready(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>, CodecError
         // Document content, not metadata: written whenever present.
         photoshop_resources: img.meta.photoshop_resources.as_deref().filter(|r| !r.is_empty()),
         photoshop_layers: img.meta.photoshop_layers.as_deref().filter(|l| !l.is_empty()),
+        coding: Coding::new(opts.tiff_compression, img.sample_type()),
         reduced: false,
     };
     // A pyramid level holds the colour and alpha only, with the profile so it shows the same.
@@ -690,6 +711,7 @@ fn encode_ready(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>, CodecError
         extra_samples: alpha_kind,
         photoshop_resources: None,
         photoshop_layers: None,
+        coding: tags.coding,
         reduced: true,
     };
 
@@ -712,13 +734,13 @@ fn encode_ready(img: &Image, opts: &EncodeOptions) -> Result<Vec<u8>, CodecError
         }
         let mut output = Output(Cursor::new(out));
         if big {
-            let mut enc = TiffEncoder::new_big(&mut output)?.with_compression(compression).with_predictor(predictor);
+            let mut enc = TiffEncoder::new_big(&mut output)?;
             write_image::<TiffKindBig>(&mut enc, img, &tags)?;
             if opts.tiff_pyramid {
                 write_pyramid::<TiffKindBig>(&mut enc, img, &level_tags)?;
             }
         } else {
-            let mut enc = TiffEncoder::new(&mut output)?.with_compression(compression).with_predictor(predictor);
+            let mut enc = TiffEncoder::new(&mut output)?;
             write_image::<TiffKindStandard>(&mut enc, img, &tags)?;
             if opts.tiff_pyramid {
                 write_pyramid::<TiffKindStandard>(&mut enc, img, &level_tags)?;
@@ -830,6 +852,65 @@ mod tests {
         }
     }
 
+    /// `img` as the `tiff` crate writes it, one strip after the other.
+    #[cfg(feature = "tiff")]
+    fn written_in_turn<C: TiffColorType>(img: &Image, data: &[C::Inner], opts: &EncodeOptions) -> Vec<u8>
+    where
+        [C::Inner]: TiffValue,
+    {
+        use tiff::encoder::{Compression, DeflateLevel, Predictor};
+        let (compression, compresses) = match opts.tiff_compression {
+            TiffCompression::None => (Compression::Uncompressed, false),
+            TiffCompression::Lzw => (Compression::Lzw, true),
+            TiffCompression::Deflate => (Compression::Deflate(DeflateLevel::Balanced), true),
+            TiffCompression::PackBits => (Compression::Packbits, false),
+        };
+        let predictor = if compresses && !img.sample_type().is_float() { Predictor::Horizontal } else { Predictor::None };
+        let (w, h) = img.dimensions();
+        let mut out = Cursor::new(Vec::new());
+        if opts.tiff_bigtiff {
+            let mut enc = TiffEncoder::new_big(&mut out).unwrap().with_compression(compression).with_predictor(predictor);
+            enc.write_image::<C>(w, h, data).unwrap();
+        } else {
+            let mut enc = TiffEncoder::new(&mut out).unwrap().with_compression(compression).with_predictor(predictor);
+            enc.write_image::<C>(w, h, data).unwrap();
+        }
+        out.into_inner()
+    }
+
+    /// Whatever the number of workers, an export of several strips is the file that the `tiff`
+    /// crate writes strip by strip, to the byte.
+    #[cfg(feature = "tiff")]
+    #[test]
+    fn strips_compressed_in_parallel_make_the_same_file() {
+        use ChannelLayout as L;
+        // Five strips, the last one short: a pool of one worker compresses four, then one.
+        let (w, h) = (1_250, 230);
+        let float = image(w, h, L::Cmyk, SampleType::F32);
+        let wide = image(w, h * 2, L::Cmyk, SampleType::U16);
+        let narrow = Image::from_raw(w, h * 4, L::Cmyk, SampleType::U8, wide.data().to_vec()).unwrap();
+        let options = |(tiff_compression, tiff_bigtiff)| EncodeOptions { tiff_compression, tiff_bigtiff, ..EncodeOptions::default() };
+        let pools = [1, 3].map(|workers| rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap());
+        let same = |img: &Image, opts: &EncodeOptions, in_turn: Vec<u8>| {
+            for pool in &pools {
+                let written = pool.install(|| crate::encode(img, Format::Tiff, opts)).unwrap();
+                let case = (opts.tiff_compression, img.sample_type(), pool.current_num_threads());
+                assert!(written == in_turn, "{case:?}: the file differs");
+            }
+        };
+        for opts in [(TiffCompression::None, false), (TiffCompression::Deflate, true), (TiffCompression::PackBits, false)].map(options) {
+            same(&narrow, &opts, written_in_turn::<colortype::CMYK8>(&narrow, narrow.data(), &opts));
+        }
+        // A strip is one row here, of one byte.
+        let line = Image::from_raw(1, 1_000_000, L::Gray, SampleType::U8, narrow.data()[..1_000_000].to_vec()).unwrap();
+        let opts = options((TiffCompression::PackBits, false));
+        same(&line, &opts, written_in_turn::<colortype::Gray8>(&line, line.data(), &opts));
+        for opts in [(TiffCompression::Lzw, true), (TiffCompression::Deflate, false)].map(options) {
+            same(&wide, &opts, written_in_turn::<colortype::CMYK16>(&wide, bytemuck::cast_slice(wide.data()), &opts));
+            same(&float, &opts, written_in_turn::<colortype::CMYK32Float>(&float, bytemuck::cast_slice(float.data()), &opts));
+        }
+    }
+
     /// A buffer that is not aligned for the sample type (here shifted by one byte) cannot be
     /// reinterpreted: it takes the copy, which reads the same bytes as `from_ne_bytes`.
     #[test]
@@ -920,6 +1001,8 @@ mod tests {
         let plain = sized(L::Rgb, SampleType::U8);
         let file = allocations(&plain, &opts);
         assert!(file > 0, "the file's own buffer");
+        let uncompressed = EncodeOptions { tiff_compression: TiffCompression::None, ..opts.clone() };
+        assert!(file > allocations(&plain, &uncompressed) + 1, "the differences and the compressed strip");
         assert!(allocations(&plain, &pyramid) > file, "the pyramid levels");
         assert!(allocations(&sized(L::Lab, SampleType::U8), &opts) > file, "the Lab copy");
 
@@ -930,7 +1013,7 @@ mod tests {
         // A half-float image is written as 32-bit float, so everything it carries is converted.
         let half = sized(L::Rgb, SampleType::F16);
         let converted = allocations(&half, &opts);
-        assert!(converted > file, "the conversion");
+        assert!(converted > allocations(&sized(L::Rgb, SampleType::F32), &opts), "the conversion");
         let mut layered = half.clone();
         layered.meta.photoshop_layers = Some(vec![0; 64]);
         assert!(allocations(&layered, &opts) > converted, "the Photoshop layers");

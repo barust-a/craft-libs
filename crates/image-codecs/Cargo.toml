@@ -65,6 +65,7 @@ bytemuck = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "qoi", "hdr"] }
 png = "0.18"
 tiff = { version = "0.11", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
+weezl = { workspace = true }
 exr = { version = "1.73", default-features = false, optional = true }
 half = "2"
 serde_json = { workspace = true }

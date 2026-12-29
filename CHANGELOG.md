@@ -1837,6 +1837,12 @@ All crates share the workspace version. See [the versioning policy](docs/version
 - A finished band is no longer shrunk with `shrink_to_fit`, which ends the process when there is no memory for the
   smaller buffer. The band keeps its larger buffer. The list of finished bands grows with `try_reserve`.
 
+### craft-image-codecs: compressed TIFFs are written on all cores
+
+- `encode` to TIFF compresses the strips of an LZW, Deflate or PackBits file in parallel on native targets. The file is
+  the same to the byte, whatever the number of threads.
+- An LZW export no longer takes a 16 MiB buffer for its encoder.
+
 ### craft-cdr: fonts by script, gradient midpoints and bitmap crops
 
 - In text of version 16 and later, Hebrew and Arabic letters take the font and size that the style names for
