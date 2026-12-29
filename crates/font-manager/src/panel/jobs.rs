@@ -275,8 +275,8 @@ pub enum Request {
     /// Copies the store families whose choice is the OS user font folder and that aren't all there yet: those
     /// installed before installs copied, or whose copy failed.
     ShareAtStart,
-    /// Removes other sources' families of the same name, then runs the install (a [`Request::Install`] or
-    /// [`Request::InstallFile`]), as one job: a failure of either ends it with that error.
+    /// Runs the install (a [`Request::Install`] or [`Request::InstallFile`]), then removes other sources' families of the
+    /// same name, as one job: a failure of either ends it with that error, and a failed install removes nothing.
     Replace(Vec<RemoveRequest>, Box<Request>),
 }
 
@@ -430,9 +430,8 @@ impl Jobs {
         };
         let id = self.next;
         self.next += 1;
-        // Canceling a replacement could leave the family it removed first missing, so it runs to its end.
         let active = download_installer(installer.as_ref(), injected);
-        let cancelable = matches!(kind, Kind::Install | Kind::Preview) && !matches!(request, Request::Replace(..)) && active.can_cancel();
+        let cancelable = matches!(kind, Kind::Install | Kind::Preview) && active.can_cancel();
         let wake = self.waker();
         let cancel = cancelable.then(|| {
             let on_commit = wake.clone();
@@ -503,17 +502,6 @@ impl Jobs {
             };
             let family = |index: &Index, i: usize| index.families().get(i).cloned().ok_or_else(|| StoreError("no such family".into()));
             let installed = Cell::new(false);
-            // When the panel saves an automation choice, only new families get one.
-            let already_installed = |family: &Family| {
-                if !save_automation_choice {
-                    return false;
-                }
-                let recorded = installer.installed_families();
-                recorded.iter().any(|f| f.source == family.source && same_family_name(&f.family, &family.family))
-                    || installer.store_families().iter().any(|(name, files)| {
-                        same_family_name(name, &family.family) && !recorded.iter().any(|f| files.iter().any(|path| path.starts_with(&f.dir)))
-                    })
-            };
             let finish_install = |done: Result<Option<()>, StoreError>, family: &Family, share: Option<bool>, existing: bool| {
                 if done?.is_none() {
                     return Ok(Finished::Canceled);
@@ -589,6 +577,15 @@ impl Jobs {
                 Request::Replace(removals, install) => (removals, *install),
                 request => (Vec::new(), request),
             };
+            let already_installed = |family: &Family| {
+                let recorded = installer.installed_families();
+                recorded.iter().any(|f| f.source == family.source && same_family_name(&f.family, &family.family))
+                    || installer.store_families().iter().any(|(name, files)| {
+                        let unrecorded = !recorded.iter().any(|f| files.iter().any(|path| path.starts_with(&f.dir)));
+                        let goes = removals.iter().any(|removal| files.iter().any(|path| removal.files.iter().any(|gone| path.starts_with(gone))));
+                        same_family_name(name, &family.family) && unrecorded && !goes
+                    })
+            };
             let mut attempted_removal = false;
             let mut removed = Vec::new();
             let mut remove = |mut request: RemoveRequest| {
@@ -600,20 +597,38 @@ impl Jobs {
                 removed.push(request);
                 Ok(())
             };
+            // Once `family` is installed, the families it replaces go. When the first of them stays, so does the store:
+            // `family` goes again, unless it was there before.
+            let replace = |done: Result<Option<()>, StoreError>,
+                           family: &Family,
+                           existing: bool,
+                           remove: &mut dyn FnMut(RemoveRequest) -> Result<(), StoreError>| {
+                if done?.is_none() {
+                    return Ok(None);
+                }
+                flag.begin_commit();
+                for (at, removal) in removals.iter().enumerate() {
+                    if let Err(error) = remove(removal.clone()) {
+                        return Err(if at == 0 && !existing { take_back(installer, family, error) } else { error });
+                    }
+                }
+                Ok(Some(()))
+            };
             let work = || -> Result<Finished, StoreError> {
                 preflight?;
-                removals.into_iter().try_for_each(&mut remove)?;
                 match request {
                     Request::Install(index, i, share, _) => {
                         let f = family(&index, i)?;
                         let existing = already_installed(&f);
                         let done = installer.install_cancelable(&index, &f, &flag, &mut progress);
+                        let done = replace(done, &f, existing, &mut remove);
                         finish_install(done, &f, share, existing)
                     }
                     Request::InstallFile(index, i, path, _) => {
                         let f = family(&index, i)?;
                         let existing = already_installed(&f);
                         let done = installer.install_file_cancelable(&index, &f, &path, &flag, &mut progress);
+                        let done = replace(done, &f, existing, &mut remove);
                         finish_install(done, &f, None, existing)
                     }
                     Request::Remove(r, _) => remove(r).map(|()| Finished::Removed),
@@ -696,6 +711,20 @@ fn injected_removal_affects_os_fonts(user_installer: &dyn Installer, installer: 
         }
     }
     Ok(false)
+}
+
+/// Removes `family`, which was just installed, because `error` kept a family it replaces.
+fn take_back(installer: &dyn Installer, family: &Family, error: StoreError) -> StoreError {
+    let entries = installer.installed_families();
+    let Some(entry) = entries.into_iter().find(|entry| entry.source == family.source && same_family_name(&entry.family, &family.family)) else {
+        return error;
+    };
+    let mut removal = RemoveRequest::new(family.family.as_str(), vec![entry.dir.clone()], true);
+    removal.target = Some(entry);
+    match installer.remove(&removal) {
+        Ok(()) => error,
+        Err(kept) => StoreError::new(format!("{error}. Couldn't remove {} after installing it: {kept}", family.family)),
+    }
 }
 
 /// The work of [`Request::ShareAtStart`]: copy each family whose choice is to share it.

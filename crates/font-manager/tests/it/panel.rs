@@ -2614,7 +2614,7 @@ fn a_same_name_install_asks_and_replace_leaves_one() {
     rig.click_injected("Install");
     rig.click("Replace");
     rig.allow_and_go_on();
-    assert_eq!(rig.store.calls()[before..], [Call::Remove("Hack".into()), Call::Install("Hack".into())]);
+    assert_eq!(rig.store.calls()[before..], [Call::Install("Hack".into()), Call::Remove("Hack".into())]);
     let families = rig.store.installed_families();
     assert_eq!(families.len(), 1, "one Hack is installed: {families:?}");
     assert_eq!(families[0].source, CRAFT_SOURCE);
@@ -2627,9 +2627,43 @@ fn a_same_name_install_asks_and_replace_leaves_one() {
     rig.click("Install");
     rig.click_injected("Replace");
     rig.allow_and_go_on();
-    assert_eq!(rig.store.calls()[before..], [Call::Remove("Hack".into()), Call::Install("Hack".into())]);
+    assert_eq!(rig.store.calls()[before..], [Call::Install("Hack".into()), Call::Remove("Hack".into())]);
     assert_eq!(rig.store.available_to_all_choice("Hack", &[]), Some(false));
     assert_eq!((rig.installed_of(CRAFT_SOURCE), rig.installed_of("google/fonts")), (0, google + 1));
+}
+
+/// A replacement that can't download, that is canceled, or whose old family can't be removed leaves the family that was
+/// installed (#10060).
+#[trial]
+fn a_replacement_that_does_not_finish_leaves_the_installed_family() {
+    type Stop = fn(&mut Rig);
+    let cases: [(&str, Stop, &str); 3] = [
+        ("offline", |rig| rig.store.fail_next("Download failed"), "Couldn't install"),
+        ("in-use", |rig| rig.store.fail_next_removal_with(|| "Removal failed".into()), "Removal failed"),
+        ("canceled", |rig| rig.click("Cancel"), "Hack"),
+    ];
+    for (name, stop, says) in cases {
+        let deferred = Arc::new(Deferred::default());
+        let mut rig = two_source_jobs(&format!("replace-{name}"), deferred.clone());
+        rig.store.set_craft_apps_only(true).unwrap();
+        rig.type_into("Search", "Hack");
+        rig.only("google/fonts");
+        rig.click("Install");
+        deferred.runner()();
+        rig.fx.settle();
+        let (installed, listed) = (rig.store.installed_families(), rig.store.store_families());
+
+        rig.only(CRAFT_SOURCE);
+        rig.click("Install");
+        rig.click("Replace");
+        stop(&mut rig);
+        deferred.runner()();
+        rig.fx.settle();
+        assert_eq!(rig.store.installed_families(), installed, "{name}");
+        assert!(installed[0].dir.is_dir(), "{name}: the font's files are there");
+        assert_eq!(rig.store.store_families(), listed, "{name}: nothing of the new family is left");
+        assert!(rig.says(says), "{name}");
+    }
 }
 
 #[trial]
@@ -2766,7 +2800,7 @@ fn a_same_name_install_reports_a_queued_style_removal_as_busy() {
 }
 
 #[trial]
-fn a_replacement_retires_a_removal_failure_even_if_its_download_fails() {
+fn a_replacement_retires_a_removal_failure_once_it_removed_the_family() {
     let deferred = Arc::new(Deferred::default());
     let mut rig = two_source_jobs("replace-after-failed-removal", deferred.clone());
     rig.type_into("Search", "Hack");
@@ -2796,10 +2830,22 @@ fn a_replacement_retires_a_removal_failure_even_if_its_download_fails() {
     rig.click("Replace");
     deferred.runner()();
     rig.fx.settle();
-    assert!(!dir.exists(), "the replacement removed the old files");
+    assert!(dir.is_dir(), "a failed download leaves the old files");
     assert!(rig.says("Couldn't install"));
+
+    rig.click("Retry");
+    rig.click("Replace");
+    deferred.runner()();
+    rig.fx.settle();
+    assert!(!dir.exists(), "the replacement removed the old files");
     assert!(!rig.present(conflict), "the replacement cleared the removed family's notice");
 
+    rig.panel.borrow_mut().set_tab(Tab::Installed);
+    rig.fx.settle();
+    rig.remove("Hack");
+    deferred.runner()();
+    rig.fx.settle();
+    rig.panel.borrow_mut().set_tab(Tab::Catalogue);
     rig.only("google/fonts");
     rig.store.set_craft_apps_only(true).unwrap();
     rig.click("Install");
@@ -2808,7 +2854,7 @@ fn a_replacement_retires_a_removal_failure_even_if_its_download_fails() {
     assert_eq!(rig.store.installed_families()[0].dir, dir);
     assert!(!rig.says("Couldn't remove"));
     rig.open("Hack");
-    assert!(!rig.present(conflict), "the failed replacement still removed the family");
+    assert!(!rig.present(conflict), "the replacement removed the family");
     rig.key(Key::Escape);
     rig.panel.borrow_mut().set_tab(Tab::Installed);
     rig.fx.settle();
@@ -3679,9 +3725,9 @@ fn browse_retry_finds_the_style_in_the_refreshed_index() {
     assert!(!rig.present("Retry"), "the retry succeeded");
 }
 
-/// A queued replacement cannot be canceled, and its outgoing family cannot be removed again.
+/// A queued replacement can be canceled, and its outgoing family can't be applied or removed again while it waits.
 #[trial]
-fn a_replacing_install_cannot_be_canceled() {
+fn a_replacing_install_keeps_its_outgoing_family_from_other_actions() {
     let deferred = Arc::new(Deferred::default());
     let mut rig = two_source_jobs("cancel-replace", deferred.clone());
     rig.type_into("Search", "Hack");
@@ -3698,7 +3744,7 @@ fn a_replacing_install_cannot_be_canceled() {
     rig.click("Install");
     rig.click("Replace");
     assert!(rig.fx.by_label("Install").is_none(), "the replacement waits");
-    assert!(rig.fx.by_label("Cancel").is_none());
+    assert!(rig.fx.by_label("Cancel").is_some(), "nothing is removed yet, so the replacement can stop");
     rig.only("google/fonts");
     rig.point_at("Hack");
     assert!(rig.fx.by_label("Apply").is_none(), "the family about to be removed can't be applied");
