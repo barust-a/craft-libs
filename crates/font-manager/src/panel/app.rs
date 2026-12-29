@@ -284,7 +284,7 @@ pub(crate) enum Pending {
     /// One file of a family, by its path in the index.
     InstallFile(usize, String),
     Preview(usize),
-    /// An install, after removing other sources' families of the same name.
+    /// An install that then removes other sources' families of the same name.
     Replace(Box<Pending>, Vec<RemoveRequest>),
 }
 
@@ -316,7 +316,7 @@ impl Pending {
 /// An install that waits for the user, as fonts of the family's name are installed already.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SameName {
-    /// Other sources' store families have the name: Replace removes them and installs; Cancel installs nothing.
+    /// Other sources' store families have the name: Replace installs and then removes them; Cancel installs nothing.
     Replace { install: Pending, others: Vec<StoreKey> },
     /// Fonts outside the store have it, which the store can't replace: nothing is installed.
     Outside(Pending),
@@ -1787,7 +1787,7 @@ impl FontsPanel {
         self.refuses_request(injected, personal)
     }
 
-    /// Confirms a replacement, removing the other sources' families and installing as one job after download consent.
+    /// Confirms a replacement: installing and then removing the other sources' families, as one job after download consent.
     fn answer_same_name(&mut self, host: Option<&Arc<Host>>, automation_command: bool) {
         if !matches!(self.same_name, Some((SameName::Replace { .. }, _))) {
             return;

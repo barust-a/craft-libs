@@ -2651,7 +2651,7 @@ fn a_replacement_that_does_not_finish_leaves_the_installed_family() {
         rig.click("Install");
         deferred.runner()();
         rig.fx.settle();
-        let (installed, listed) = (rig.store.installed_families(), rig.store.store_families());
+        let installed = rig.store.installed_families();
 
         rig.only(CRAFT_SOURCE);
         rig.click("Install");
@@ -2661,8 +2661,59 @@ fn a_replacement_that_does_not_finish_leaves_the_installed_family() {
         rig.fx.settle();
         assert_eq!(rig.store.installed_families(), installed, "{name}");
         assert!(installed[0].dir.is_dir(), "{name}: the font's files are there");
-        assert_eq!(rig.store.store_families(), listed, "{name}: nothing of the new family is left");
         assert!(rig.says(says), "{name}");
+    }
+}
+
+/// A replacement counts a family another app removed meanwhile as removed. When only one of two families goes, the new
+/// one stays with its choice saved, and the message names the family that is left.
+#[trial]
+fn a_replacement_goes_on_when_a_replaced_family_is_gone() {
+    type Before = fn(&Arc<FakeStore>, RemoveRequest);
+    let cases: [(&str, Before, &[&str], Option<&str>); 2] = [
+        (
+            "gone",
+            |store, hack| {
+                let other_app = Arc::clone(store);
+                store.after_next_install(move || other_app.remove(&hack).unwrap());
+            },
+            &["Hack"],
+            None,
+        ),
+        (
+            "one-stays",
+            |store, _| store.fail_next_removal_with(|| "Removal failed".into()),
+            &["Hack", "Hack"],
+            Some("Removal failed. Hack is installed, but Hack (google/fonts) is still there"),
+        ),
+    ];
+    for (name, before, left, says) in cases {
+        let root = root(&format!("replace-two-{name}"));
+        let index = replacement_index(index(), r#""Ubuntu-Light""#);
+        let hack = epaint_default_fonts::HACK_REGULAR.to_vec();
+        let ubuntu = epaint_default_fonts::UBUNTU_LIGHT.to_vec();
+        let files = HashMap::from([(HACK.to_owned(), hack.clone()), (CRAFT_HACK.to_owned(), hack), (UBUNTU.to_owned(), ubuntu)]);
+        let store = Arc::new(FakeStore::new(root.join("store"), files));
+        store.allow_downloads(true).unwrap();
+        store.set_craft_apps_only(true).unwrap();
+        for family in ["Hack", "Ubuntu"] {
+            store.install(&index, index.family_from("google/fonts", family).unwrap(), &mut |_| {}).unwrap();
+        }
+        let google_hack = store.installed_families().into_iter().find(|family| family.family == "Hack").unwrap();
+        let removal = RemoveRequest::new("Hack", vec![google_hack.dir], true);
+
+        let panel = FontsPanel::new(Options::new(catalog(&root), store.clone(), Ok(index)));
+        let mut rig = show(panel, store.clone(), host_with(Arc::new(MemorySections::default()), Arc::new(InlineJobs)));
+        rig.only(CRAFT_SOURCE);
+        rig.open("Hack");
+        rig.click("Install All");
+        before(&store, removal);
+        rig.click("Replace");
+        let families: Vec<_> = store.installed_families().into_iter().map(|family| family.family).collect();
+        assert_eq!(families, left, "{name}");
+        assert_eq!(store.available_to_all_choice("Hack", &[]), Some(false), "{name}: the choice is saved");
+        assert_eq!(rig.says("Removal failed"), says.is_some(), "{name}");
+        assert!(says.is_none_or(|says| rig.says(says)), "{name}");
     }
 }
 

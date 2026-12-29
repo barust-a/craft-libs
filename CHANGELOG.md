@@ -2704,8 +2704,8 @@ These change `SystemClipboard`'s `capture_offer`, `read_paste_from` and `read_fi
 
 - Replace installs the new family first and then removes the one it replaces. A download that fails or is canceled
   leaves the installed family in place. It was removed before, so a failed download left neither.
-- Cancel works during a replacement. When the family to replace can't be removed, the new one is taken out again, so the
-  store stays as it was.
+- Cancel works during the download of a replacement. When the family to replace can't be removed, the new one is taken
+  out again. When only some of several can't, the new one stays and the message names the one that is left.
 
 ### craft-font-manager: the date of a font list comes from craft-i18n instead of chrono
 
